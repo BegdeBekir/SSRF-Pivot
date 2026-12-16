@@ -248,10 +248,39 @@ final class Targets {
 
     /** Expands a user redirector template; {@code {target}} becomes the URL-encoded target. Null when unusable. */
     static String redirect(String template, String targetUrl) {
-        if (template == null || template.isBlank() || !template.contains("{target}")) return null;
+        if (template == null || template.isBlank() || redirectProblem(template) != null) return null;
         String t = template.trim();
-        if (parse(t.replace("{target}", "x")) == null) return null;
         return t.replace("{target}", URLEncoder.encode(targetUrl, StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Why a non-empty redirector template cannot be used (the redirector phase would be skipped), or null when it is
+     * empty (the phase is simply off) or usable. Shared by the settings validation and {@link #redirect}.
+     */
+    static String redirectProblem(String template) {
+        if (template == null || template.isBlank()) return null;
+        String t = template.trim();
+        if (!t.contains("{target}")) return "the template has no {target} placeholder";
+        if (t.contains(" ")) return "the template contains a space";
+        if (parse(t.replace("{target}", "x")) == null) return "the template is not an absolute http:// or https:// URL";
+        return null;
+    }
+
+    /** Non-comment lines of the target list that are not http(s) URLs (they are ignored by {@link #targetList}). */
+    static List<String> invalidTargets(String targets) {
+        List<String> out = new ArrayList<>();
+        for (String l : lines(targets)) if (parse(l) == null) out.add(l);
+        return out;
+    }
+
+    /** Non-comment lines of the host-name list that do not make a valid {@code http://name/} URL. */
+    static List<String> invalidHostnames(String hostnames) {
+        List<String> out = new ArrayList<>();
+        for (String n : lines(hostnames)) {
+            String url = n.contains("://") ? n : "http://" + n + (n.contains("/") ? "" : "/");
+            if (parse(url) == null) out.add(n);
+        }
+        return out;
     }
 
     static List<String> lines(String s) {

@@ -33,6 +33,7 @@ short form, IPv4-mapped IPv6, and optionally a redirect through your own redirec
 - **Precise issues**: High when an internal or metadata target is REACHABLE (CERTAIN when the response carries a service signature such as Redis or metadata credentials), Medium for an inconsistent filter, Info for the map itself.
 - **Query, form and JSON parameters**: URL-like values in the query string, an `application/x-www-form-urlencoded` body or a JSON body (top-level or nested string values) are offered; the request is replayed with its own method and body, only that value replaced (JSON stays valid, Content-Length is recomputed).
 - **Safe by design**: explicit context-menu action only; the targets the application is made to fetch are plain `http(s)` GET URLs (no bodies, no gopher/dict/file sent to internal services); request budget and delay; scope-respecting. Each probe resends the original request once, so use it on idempotent fetch endpoints (previews, imports, webhook tests).
+- **Nothing fails silently**: a skipped phase (invalid redirector template, target lines that are not URLs, exhausted budget) is a row in the results; Collaborator, classification and issue errors are logged with the target, parameter and phase and counted in the tab. Without Collaborator the tab shows a warning banner and the action is disabled instead of running half an assessment.
 - Results table with all evidence per row (probe, baselines, refused original), HTML / Markdown report export, results saved in the project.
 
 ## Compared with similar extensions
@@ -47,7 +48,7 @@ SSRF-Pivot does no bulk discovery or blind spraying; it is meant to be run on th
 
 ## How it works
 
-1. **Step 0** — the parameter is set to `http://<collaborator>/`; SSRF-Pivot polls Collaborator (on a worker thread) for up to *Collaborator wait* seconds.
+1. **Step 0** — the parameter is set to `http://<collaborator>/`; SSRF-Pivot waits up to *Collaborator wait* seconds for the interaction; one shared poller asks Collaborator at most every 3 seconds for all running assessments together.
 2. **Step 1** — baselines: the confirmed fetch (success), `http://<collaborator>:1/` (closed port), `http://<random>.invalid/` (unresolvable). A baseline that itself looks like a policy refusal becomes a filter signature.
 3. **Step 2** — every target is probed and classified against the baselines:
 
@@ -88,10 +89,12 @@ SSRF-Pivot does no bulk discovery or blind spraying; it is meant to be run on th
 - **Internal host names** — extra targets (`http://name/`), also treated as internal for severity.
 - **Collaborator wait (s)** — how long Step 0 polls for the interaction (default 10).
 - **Delay between requests (ms)** (default 100) and **Request budget per assessment** (default 150).
-- **Redirector template** — optional URL of a redirector you control, with `{target}` for the URL-encoded target; used only for refused addresses.
+- **Redirector template** — optional URL of a redirector you control, with `{target}` for the URL-encoded target; used only for refused addresses. A template without `{target}` or that is not an absolute http(s) URL is flagged in red next to the field, and an assessment reports the redirector phase as **SKIPPED**. Target and host-name lines that are not valid are flagged the same way and listed as skipped in the results.
 - **Only assess in-scope requests** (default on), **Report findings as Burp issues** (default on).
 
-Requires Burp Suite Professional (Collaborator and scanner issues). In Community the assessment stops at Step 0 with UNVERIFIABLE.
+Requires Burp Suite Professional (Collaborator and scanner issues). When Collaborator is unavailable (Community, or Collaborator disabled in Settings > Project > Collaborator) the tab shows a warning banner with a **Retry** button and the assess action is disabled. The tab also shows a failure counter; details are in Extensions > Errors.
+
+SSRF-Pivot is deliberately a manual tool, not an active scan check: Burp Scanner already detects SSRF out of band, and the mapping step points the server at many internal and metadata addresses, which must only happen on the parameter you choose.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
@@ -171,18 +174,18 @@ build.sh / build.ps1                         one-command build without Maven
 | [WriteProof](https://github.com/BegdeBekir/WriteProof) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
 | [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
 | [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
-| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map the content behind a 401/403 and find children where access control is not enforced |
-| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
+| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map what exists behind a 401/403 and find children where access control is missing |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Second-order sink mapper: where stored input resurfaces, for stored XSS and CSV injection |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
 | **SSRF-Pivot** (this one) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
-| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Mass assignment proven by read-back; data exposure judged against the app's client code |
 | [ResetPoison](https://github.com/BegdeBekir/ResetPoison) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
 | [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
 | [RaceForge](https://github.com/BegdeBekir/RaceForge) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
 | [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
 | [ChunkHunter](https://github.com/BegdeBekir/ChunkHunter) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
+| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit the stored upload: who can read it, guessable names, serving headers, signed URLs |
 
 ## Legal disclaimer
 

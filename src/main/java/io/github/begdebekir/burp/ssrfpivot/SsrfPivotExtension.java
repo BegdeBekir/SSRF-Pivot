@@ -3,12 +3,13 @@ package io.github.begdebekir.burp.ssrfpivot;
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.collaborator.CollaboratorClient;
+import burp.api.montoya.collaborator.CollaboratorPayload;
 import burp.api.montoya.collaborator.Interaction;
-import burp.api.montoya.collaborator.InteractionFilter;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.params.HttpParameterType;
 import burp.api.montoya.http.message.params.ParsedHttpParameter;
 import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
@@ -25,12 +26,13 @@ import io.github.begdebekir.burp.ssrfpivot.Oracle.Sample;
 import io.github.begdebekir.burp.ssrfpivot.Targets.Url;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
@@ -44,21 +46,42 @@ import java.util.regex.Pattern;
  * fetch, a refused connection and an unresolvable host. Step 2 builds a reachability map over a user-editable list of
  * internal targets (REACHABLE / CLOSED / FILTERED / UNKNOWN, each with its response as evidence). Step 3 tests, for every
  * address the application's filter refuses, whether equivalent spellings of the same address are treated differently.
- * The chosen request is replayed with its own method and body; only http(s) URLs are placed in the parameter, and nothing runs without a context-menu action.</p>
+ * The chosen request is replayed with its own method and body; only http(s) URLs are placed in the parameter, and nothing
+ * runs without a context-menu action.</p>
+ *
+ * <p><b>Why this is a manual tool and not an active scan check.</b> SSRF-Pivot does not detect SSRF: Burp Scanner
+ * already does that with its own out-of-band (Collaborator) checks, and a scan check here would only duplicate them.
+ * It starts from one parameter the tester has chosen as a confirmed or suspected fetch parameter, waits up to the
+ * configured Collaborator wait (up to two minutes) to prove the fetch, and then deliberately points the server at up to
+ * the request budget (150 by default, up to 2 000) of internal addresses, the cloud metadata service and alternative
+ * spellings of refused addresses. Run by the scanner on every audited insertion point, that would send internal-network
+ * and metadata requests through every URL-like parameter of every crawled request, with multi-second waits per
+ * parameter. The assessment therefore runs only from the context menu, on the parameter the tester picks; its confirmed
+ * findings are added to the site map with {@code api.siteMap().add}, and a failed insertion is logged.</p>
  */
 public class SsrfPivotExtension implements BurpExtension {
-    static final String NAME = "SSRF-Pivot";
+    /** Shown in Burp's Extensions list and the BApp Store; the tab keeps the short name. */
+    static final String NAME = "SSRF-Pivot \u2013 SSRF Reachability Mapper";
+    static final String TAB = "SSRF-Pivot";
     static final String MENU = "SSRF-Pivot: assess this fetch parameter";
+    /** Collaborator poll interval of the shared poller (all assessments together). */
+    static final long POLL_MS = 3000;
+    static final String COLLAB_HELP = "Check that this is Burp Suite Professional with Burp Collaborator enabled "
+            + "(Settings > Project > Collaborator), then click Retry.";
+    private static final Color ERROR_RED = new Color(0xC0, 0x30, 0x30);
 
     private MontoyaApi api;
     private ExecutorService pool;
     private volatile CollaboratorClient client;
+    private volatile CollabPoller poller;
     private volatile String collabError = "";
-    private ResultsTable table;
+    private volatile ResultsTable table;
     private final AtomicInteger counter = new AtomicInteger();
     private final AtomicInteger assessed = new AtomicInteger();
     private final AtomicInteger reachableInternal = new AtomicInteger();
     private final AtomicInteger bypasses = new AtomicInteger();
+    private final AtomicInteger failures = new AtomicInteger();
+    private volatile String lastFailure = "";
 
     private JTextArea targets;
     private JTextArea hostnames;
@@ -69,31 +92,92 @@ public class SsrfPivotExtension implements BurpExtension {
     private JCheckBox onlyInScope;
     private JCheckBox reportIssues;
     private JLabel stats;
+    private JLabel failureStatus;
+    private JLabel redirectError;
+    private JLabel targetsError;
+    private JLabel collabStatus;
+    private JPanel collabBanner;
+    private JLabel collabBannerText;
 
     @Override
     public void initialize(MontoyaApi api) {
         this.api = api;
-        api.extension().setName("SSRF Pivot");
+        api.extension().setName(NAME);
         pool = Workers.pool(api, "ssrfpivot", 2);
-        try {
-            client = api.collaborator().createClient();
-        } catch (Throwable t) {
-            client = null;
-            collabError = t.getMessage() == null ? t.toString() : t.getMessage();
-        }
+        initCollaborator();
         SwingUtilities.invokeLater(() -> {
             JComponent ui = buildUi();
             Ui.themed(api, ui);
-            api.userInterface().registerSuiteTab(NAME, ui);
+            api.userInterface().registerSuiteTab(TAB, ui);
         });
         api.userInterface().registerContextMenuItemsProvider(new Menu());
         api.extension().registerUnloadingHandler(() -> {
+            CollabPoller p = poller;
+            if (p != null) p.stop();
+            ResultsTable t = table;
+            if (t != null) t.saveNow();
             if (pool != null) pool.shutdownNow();
-            if (table != null) table.saveNow();
         });
         api.logging().logToOutput(NAME + " loaded. Right-click a request with a fetch (URL) parameter and choose \""
                 + MENU + "\". Burp Collaborator: " + (client != null ? "available" : "NOT available (" + collabError
-                + ") — Burp Suite Professional is required"));
+                + "); assessments are disabled until it is"));
+    }
+
+    // ------------------------------------------------------------------ Collaborator
+
+    /** Creates the Collaborator client and the shared poller; on failure disables assessments and says why. */
+    void initCollaborator() {
+        CollabPoller old = poller;
+        if (old != null) old.stop();
+        try {
+            CollaboratorClient c = api.collaborator().createClient();
+            if (c == null) throw new IllegalStateException("Burp returned no Collaborator client");
+            poller = new CollabPoller(() -> hits(c), POLL_MS,
+                    e -> api.logging().logToError(TAB + ": Collaborator poll failed (shared poller): " + e, e));
+            collabError = "";
+            client = c;
+            Ui.later(this::showCollaboratorState);
+        } catch (RuntimeException | LinkageError e) {
+            collaboratorUnavailable(e.getMessage() == null ? e.toString() : e.getMessage());
+        }
+    }
+
+    /** Puts the extension in the "Collaborator unavailable" state: run action disabled, warning banner shown. */
+    void collaboratorUnavailable(String reason) {
+        client = null;
+        CollabPoller p = poller;
+        poller = null;
+        if (p != null) p.stop();
+        collabError = reason == null || reason.isBlank() ? "unknown reason" : reason;
+        api.logging().logToError(TAB + ": Burp Collaborator is not available (" + collabError + "). Assessments are "
+                + "disabled because the outbound fetch cannot be proved. " + COLLAB_HELP);
+        Ui.later(this::showCollaboratorState);
+    }
+
+    /** Retry button: creates the client again off the event thread. */
+    void retryCollaborator() {
+        Workers.run(api, pool, this::initCollaborator);
+    }
+
+    private static List<CollabPoller.Hit> hits(CollaboratorClient c) {
+        List<CollabPoller.Hit> out = new ArrayList<>();
+        for (Interaction i : c.getAllInteractions())
+            out.add(new CollabPoller.Hit(String.valueOf(i.id()), i.type() == null ? null : i.type().name()));
+        return out;
+    }
+
+    /** Must be called on the EDT. */
+    private void showCollaboratorState() {
+        if (collabBanner == null) return;
+        boolean ok = client != null;
+        collabBanner.setVisible(!ok);
+        collabBannerText.setText("Burp Collaborator is unavailable (" + collabError + "). SSRF-Pivot needs it to prove the "
+                + "fetch, so the assess action is disabled. " + COLLAB_HELP);
+        collabStatus.setText(ok ? "Burp Collaborator: ready (one shared poll every " + POLL_MS / 1000 + " s)"
+                : "Burp Collaborator: NOT available, assessments disabled");
+        collabStatus.setForeground(ok ? stats.getForeground() : ERROR_RED);
+        collabBanner.revalidate();
+        collabBanner.repaint();
     }
 
     // ------------------------------------------------------------------ UI
@@ -112,59 +196,114 @@ public class SsrfPivotExtension implements BurpExtension {
         onlyInScope = new JCheckBox("Only assess in-scope requests", Ui.prefBool(api, "sp.scope", true));
         reportIssues = new JCheckBox("Report findings as Burp issues", Ui.prefBool(api, "sp.issues", true));
         stats = new JLabel(statsText());
-        JLabel collab = Ui.plainLabel(client != null ? "Burp Collaborator: ready"
-                : "Burp Collaborator: NOT available (Burp Suite Professional is required)");
+        failureStatus = Ui.plainLabel(" ");
+        redirectError = Ui.plainLabel(" ");
+        redirectError.setForeground(ERROR_RED);
+        targetsError = Ui.plainLabel(" ");
+        targetsError.setForeground(ERROR_RED);
+        collabStatus = Ui.plainLabel(" ");
+
+        collabBannerText = Ui.plainLabel(" ");
+        collabBannerText.setForeground(ERROR_RED);
+        collabBanner = new JPanel(new BorderLayout(8, 0));
+        collabBanner.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createLineBorder(ERROR_RED),
+                BorderFactory.createEmptyBorder(4, 8, 4, 8)));
+        collabBanner.add(collabBannerText, BorderLayout.CENTER);
+        collabBanner.add(Ui.button("Retry", e -> retryCollaborator()), BorderLayout.EAST);
 
         JButton save = Ui.button("Save settings", e -> saveSettings());
         JButton reset = Ui.button("Default targets", e -> targets.setText(Targets.DEFAULT_TARGETS));
+        DocumentListener dl = new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { validateSettings(); }
+            @Override public void removeUpdate(DocumentEvent e) { validateSettings(); }
+            @Override public void changedUpdate(DocumentEvent e) { validateSettings(); }
+        };
+        targets.getDocument().addDocumentListener(dl);
+        hostnames.getDocument().addDocumentListener(dl);
+        redirectTemplate.getDocument().addDocumentListener(dl);
 
         JPanel left = Ui.stack(
                 Ui.titled("Targets (http/https URLs, one per line)", Ui.scroll(targets)),
-                Ui.titled("Internal host names (optional)", Ui.scroll(hostnames)));
+                Ui.titled("Internal host names (optional)", Ui.scroll(hostnames)),
+                targetsError);
         JPanel right = Ui.stack(
                 Ui.field("Collaborator wait (s): ", collabWait),
                 Ui.field("Delay between requests (ms): ", delayMs),
                 Ui.field("Request budget per assessment: ", budget),
                 Ui.field("Redirector template (optional): ", redirectTemplate),
+                redirectError,
                 Ui.row(onlyInScope, reportIssues),
                 Ui.row(save, reset),
-                Ui.row(collab),
-                Ui.row(stats));
+                Ui.row(collabStatus),
+                Ui.row(stats),
+                Ui.row(failureStatus));
         JPanel config = new JPanel(new GridLayout(1, 2, 8, 0));
         config.add(left);
         config.add(right);
 
-        table = new ResultsTable(api,
+        ResultsTable t = new ResultsTable(api,
                 new String[]{"#", "Parameter", "Step", "Target", "Response", "Result", "Endpoint"},
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class, String.class, String.class});
-        table.persistIn("table");
-        table.setReportTitle("SSRF-Pivot — SSRF reachability map");
-        table.setColumnWidths(45, 90, 110, 300, 110, 420, 300);
+        t.persistIn("table");
+        t.setReportTitle("SSRF-Pivot — SSRF reachability map");
+        t.setColumnWidths(45, 90, 110, 300, 110, 420, 300);
+        table = t;
 
-        JPanel top = new JPanel(new BorderLayout());
-        top.add(Ui.header("SSRF-Pivot — what can this fetch parameter reach?",
+        JPanel north = new JPanel(new BorderLayout());
+        north.add(Ui.header("SSRF-Pivot — what can this fetch parameter reach?",
                 "Confirms the fetch with Burp Collaborator, learns how the app reports success / refused / unresolvable, then maps "
                         + "internal targets (<b>REACHABLE</b> / <b>CLOSED</b> / <b>FILTERED</b> / <b>UNKNOWN</b>) and checks whether the URL "
                         + "filter treats other spellings of a refused address differently. Every probe <b>resends the original request</b> "
                         + "(same method and body, only the chosen value replaced): use it on idempotent fetch endpoints such as "
                         + "previews, imports or webhook tests."), BorderLayout.NORTH);
+        north.add(collabBanner, BorderLayout.SOUTH);
+
+        JPanel top = new JPanel(new BorderLayout());
+        top.add(north, BorderLayout.NORTH);
         top.add(config, BorderLayout.CENTER);
 
         JPanel root = new JPanel(new BorderLayout());
         root.add(top, BorderLayout.NORTH);
-        root.add(table, BorderLayout.CENTER);
+        root.add(t, BorderLayout.CENTER);
+        validateSettings();
+        showCollaboratorState();
+        updateStats();
         return root;
     }
 
     private int intPref(String key, int def) {
         try {
             return Integer.parseInt(Ui.pref(api, key, String.valueOf(def)).trim());
-        } catch (RuntimeException e) {
-            return def;
+        } catch (NumberFormatException e) {
+            return def;     // a stored value that is not a number: the default is the intended fallback
         }
     }
 
+    /**
+     * Shows, next to the fields, every setting that will be ignored or skipped. Must be called on the EDT.
+     * @return true when every setting is usable as typed
+     */
+    private boolean validateSettings() {
+        if (redirectError == null) return true;
+        String problem = Targets.redirectProblem(redirectTemplate.getText());
+        redirectError.setText(problem == null ? " " : "Redirector phase will be skipped: " + problem
+                + " (example: https://redirect.example.net/?to={target})");
+        List<String> badTargets = Targets.invalidTargets(targets.getText());
+        List<String> badHosts = Targets.invalidHostnames(hostnames.getText());
+        List<String> parts = new ArrayList<>();
+        if (!badTargets.isEmpty()) parts.add("target line(s) that are not http/https URLs will be skipped: " + shortList(badTargets));
+        if (!badHosts.isEmpty()) parts.add("host name(s) that are not valid will be skipped: " + shortList(badHosts));
+        targetsError.setText(parts.isEmpty() ? " " : String.join("; ", parts));
+        return problem == null && parts.isEmpty();
+    }
+
+    static String shortList(List<String> l) {
+        List<String> head = l.size() > 5 ? l.subList(0, 5) : l;
+        return String.join(", ", head) + (l.size() > 5 ? " (+" + (l.size() - 5) + " more)" : "");
+    }
+
     private void saveSettings() {
+        validateSettings();
         Ui.savePref(api, "sp.targets", targets.getText());
         Ui.savePref(api, "sp.hosts", hostnames.getText());
         Ui.savePref(api, "sp.redirect", redirectTemplate.getText());
@@ -176,20 +315,51 @@ public class SsrfPivotExtension implements BurpExtension {
     }
 
     private String statsText() {
-        return "Assessed: " + assessed.get() + " | Internal reachable: " + reachableInternal.get() + " | Filter bypasses: " + bypasses.get();
+        return "Assessed: " + assessed.get() + " | Internal reachable: " + reachableInternal.get() + " | Filter bypasses: "
+                + bypasses.get() + " | Failures: " + failures.get();
+    }
+
+    /** Must be called on the EDT. */
+    private void updateStats() {
+        if (stats == null) return;
+        stats.setText(statsText());
+        int f = failures.get();
+        failureStatus.setText(f == 0 ? "No failures." : f + " failure(s); last: " + lastFailure
+                + " (details in Extensions > Errors)");
+        failureStatus.setForeground(f == 0 ? stats.getForeground() : ERROR_RED);
+    }
+
+    /**
+     * Records a failure that happened during a run: logged to Burp's error log with the target, the parameter and the
+     * phase, counted, and shown under the settings.
+     */
+    void failure(String phase, String target, String param, Throwable t, String message) {
+        failures.incrementAndGet();
+        String what = phase + " · " + target + (param == null ? "" : " (" + param + ")");
+        lastFailure = what;
+        String text = TAB + ": " + phase + " failed — target " + target + (param == null ? "" : ", parameter " + param)
+                + ": " + (message != null ? message : String.valueOf(t));
+        if (t != null) api.logging().logToError(text, t);
+        else api.logging().logToError(text);
+        Ui.later(this::updateStats);
     }
 
     // ------------------------------------------------------------------ settings snapshot
 
     /** Settings read once on the EDT when an assessment starts, so the worker never touches Swing components. */
     record Settings(List<String> targets, Set<String> internalNames, String redirectTemplate, int waitSeconds,
-                    int delayMs, int budget, boolean onlyInScope, boolean reportIssues) {}
+                    int delayMs, int budget, boolean onlyInScope, boolean reportIssues,
+                    List<String> invalidTargets, String redirectProblem) {}
 
+    /** Must be called on the EDT. */
     private Settings snapshot() {
+        List<String> bad = new ArrayList<>(Targets.invalidTargets(targets.getText()));
+        bad.addAll(Targets.invalidHostnames(hostnames.getText()));
         return new Settings(Targets.targetList(targets.getText(), hostnames.getText()),
                 Targets.internalNames(hostnames.getText()), redirectTemplate.getText(),
                 (Integer) collabWait.getValue(), (Integer) delayMs.getValue(), (Integer) budget.getValue(),
-                onlyInScope.isSelected(), reportIssues.isSelected());
+                onlyInScope.isSelected(), reportIssues.isSelected(),
+                List.copyOf(bad), Targets.redirectProblem(redirectTemplate.getText()));
     }
 
     // ------------------------------------------------------------------ engine
@@ -206,6 +376,7 @@ public class SsrfPivotExtension implements BurpExtension {
         final ParsedHttpParameter param;
         final Settings s;
         int sent;
+        String phase = "Step 0";
 
         Run(HttpRequest base, ParsedHttpParameter param, Settings s) {
             this.base = base;
@@ -215,6 +386,10 @@ public class SsrfPivotExtension implements BurpExtension {
 
         boolean budgetLeft() {
             return sent < s.budget();
+        }
+
+        String label() {
+            return paramLabel(param);
         }
 
         Probe probe(String url) {
@@ -238,16 +413,28 @@ public class SsrfPivotExtension implements BurpExtension {
         }
 
         void row(String step, String target, Probe p, String result, Color color, LinkedHashMap<String, HttpRequestResponse> extra) {
+            ResultsTable t = table;
+            if (t == null) {
+                api.logging().logToError(TAB + ": results table not ready; row dropped: " + step + " " + target + " " + result);
+                return;
+            }
             LinkedHashMap<String, HttpRequestResponse> m = new LinkedHashMap<>();
             if (p != null && p.rr() != null) m.put("Probe", p.rr());
             if (extra != null) m.putAll(extra);
             String resp = p == null ? "—" : p.sample() == null ? "no response"
                     : p.sample().status() + " / " + Net.length(p.rr()) + "b / " + p.sample().ms() + " ms";
-            table.add(new Object[]{counter.incrementAndGet(), paramLabel(param), step, target, resp, result, base.method() + " " + base.url()}, color, m);
+            t.add(new Object[]{counter.incrementAndGet(), label(), step, target, resp, result, base.method() + " " + base.url()}, color, m);
+        }
+
+        /** A failure inside the run: logged with context, counted, and shown as a row so the map is never silently short. */
+        void failed(String target, Throwable t) {
+            failure(phase, target, label() + " of " + base.method() + " " + base.url(), t, null);
+            row(phase, target, null, "ERROR · " + phase + " failed for this target: " + t
+                    + " (details in Extensions > Errors)", ResultsTable.YELLOW, null);
         }
     }
 
-    /** Runs one assessment. Called on the worker pool only (it sends requests and polls Collaborator). */
+    /** Runs one assessment. Called on the worker pool only (it sends requests and waits for Collaborator). */
     void assess(HttpRequest base, ParsedHttpParameter param, Settings s) {
         Run run = new Run(base, param, s);
         assessed.incrementAndGet();
@@ -257,29 +444,42 @@ public class SsrfPivotExtension implements BurpExtension {
                 return;
             }
             CollaboratorClient c = client;
-            if (c == null) {
+            CollabPoller cp = poller;
+            if (c == null || cp == null) {
                 run.row("Step 0", "—", null, "UNVERIFIABLE · Burp Collaborator is not available (" + collabError
-                        + "). SSRF-Pivot needs Burp Suite Professional to prove the fetch.", null, null);
+                        + "). SSRF-Pivot needs it to prove the fetch. " + COLLAB_HELP, ResultsTable.YELLOW, null);
                 return;
             }
 
             // Step 0: prove the server fetches the parameter.
-            String oast = c.generatePayload().toString();
+            run.phase = "Step 0 Collaborator payload";
+            CollaboratorPayload payload = c.generatePayload();
+            String oast = payload.toString();
             String okUrl = "http://" + oast + "/";
+            CollabPoller.Waiter waiter = cp.register(String.valueOf(payload.id()), oast);
+            run.phase = "Step 0 confirmation probe";
             Probe confirm = run.probe(okUrl);
-            List<String> kinds = waitForInteraction(c, oast, s.waitSeconds());
-            if (kinds.isEmpty()) {
+            run.phase = "Step 0 Collaborator polling";
+            CollabPoller.Result polled = cp.await(waiter, s.waitSeconds());
+            if (polled.error() != null) {
+                failure(run.phase, okUrl, run.label() + " of " + base.method() + " " + base.url(), null, polled.error());
+                run.row("Step 0", okUrl, confirm, "UNVERIFIABLE · " + polled.error() + ": the fetch could not be checked, "
+                        + "no map was built (details in Extensions > Errors)", ResultsTable.YELLOW, null);
+                return;
+            }
+            if (!polled.found()) {
                 run.row("Step 0", okUrl, confirm, "UNVERIFIABLE · no Collaborator interaction within " + s.waitSeconds()
                         + " s: the server did not fetch this parameter (or egress is blocked). No map was built.", null, null);
                 return;
             }
-            run.row("Step 0", okUrl, confirm, "CONFIRMED-OUTBOUND · Collaborator interaction: " + String.join(", ", kinds), null, null);
+            run.row("Step 0", okUrl, confirm, "CONFIRMED-OUTBOUND · Collaborator interaction: " + String.join(", ", polled.kinds()), null, null);
             if (confirm.sample() == null) {
                 run.row("Step 1", "—", null, "UNKNOWN · the application gave no response to the confirmed fetch; no oracle", null, null);
                 return;
             }
 
             // Step 1: response oracle.
+            run.phase = "Step 1 baselines";
             String closedUrl = "http://" + c.generatePayload().toString() + ":1/";
             String invalidUrl = "http://" + Text.rand(12) + ".invalid/";
             Probe closedP = run.probe(closedUrl);
@@ -296,31 +496,48 @@ public class SsrfPivotExtension implements BurpExtension {
             }
 
             // Step 2: reachability map.
+            run.phase = "Step 2 map";
+            if (!s.invalidTargets().isEmpty())
+                run.row("Step 2 map", "—", null, "SKIPPED · " + s.invalidTargets().size() + " line(s) of the target / host-name "
+                        + "lists are not valid http(s) targets and were not probed: " + shortList(s.invalidTargets()), ResultsTable.YELLOW, null);
             List<Entry> map = new ArrayList<>();
             boolean truncated = false;
             for (String t : s.targets()) {
                 if (!run.budgetLeft()) { truncated = true; break; }
-                Url u = Targets.parse(t);
-                Probe p = run.probe(t);
-                Outcome o = confirmReachable(run, oracle, t, null, oracle.classify(p.sample()));
-                Entry e = new Entry(t, u, o, p);
-                map.add(e);
-                boolean internal = Targets.isInternal(u.host(), s.internalNames());
-                Color color = o.reach() == Reach.REACHABLE && internal ? ResultsTable.RED : null;
-                run.row("Step 2 map", t, p, o.label(), color, baselines(confirm, closedP, invalidP));
-                if (o.reach() == Reach.REACHABLE && internal) reportReachable(run, e, null, confirm, closedP);
+                try {
+                    run.phase = "Step 2 probe";
+                    Url u = Targets.parse(t);
+                    Probe p = run.probe(t);
+                    run.phase = "Step 2 classification";
+                    Outcome o = confirmReachable(run, oracle, t, null, oracle.classify(p.sample()));
+                    Entry e = new Entry(t, u, o, p);
+                    map.add(e);
+                    boolean internal = Targets.isInternal(u.host(), s.internalNames());
+                    Color color = o.reach() == Reach.REACHABLE && internal ? ResultsTable.RED : null;
+                    run.row("Step 2 map", t, p, o.label(), color, baselines(confirm, closedP, invalidP));
+                    if (o.reach() == Reach.REACHABLE && internal) reportReachable(run, e, null, confirm, closedP);
+                } catch (RuntimeException ex) {
+                    run.failed(t, ex);
+                }
             }
             if (truncated) run.row("Step 2 map", "—", null, "UNKNOWN · request budget (" + s.budget() + ") exhausted; remaining targets not probed", null, null);
 
             // Step 3: filter consistency on equivalent notations of refused addresses.
+            run.phase = "Step 3 filter";
             filterConsistency(run, oracle, map, confirm, closedP, invalidP);
 
+            run.phase = "map issue";
             reportMap(run, map, confirm, closedP, invalidP);
         } catch (Throwable t) {
-            log("error assessing " + base.url() + ": " + t);
-            api.logging().logToError(NAME + " assessment failed: " + t, t);
+            failure("assessment (" + run.phase + ")", base.method() + " " + base.url(), run.label(), t, null);
+            try {
+                run.row(run.phase, "—", null, "ERROR · the assessment stopped during " + run.phase + ": " + t
+                        + " (details in Extensions > Errors); the map above is incomplete", ResultsTable.YELLOW, null);
+            } catch (RuntimeException e2) {
+                api.logging().logToError(TAB + ": could not add the error row for " + base.url() + ": " + e2, e2);
+            }
         } finally {
-            Ui.later(() -> { if (stats != null) stats.setText(statsText()); });
+            Ui.later(this::updateStats);
         }
     }
 
@@ -342,51 +559,76 @@ public class SsrfPivotExtension implements BurpExtension {
             byAddress.computeIfAbsent(Targets.dotted(ip), k -> new ArrayList<>()).add(e);
         }
         String template = run.s.redirectTemplate();
+        boolean redirectorSet = template != null && !template.isBlank();
+        String redirectNote = "";
+        if (run.s.redirectProblem() != null) {
+            run.row("Step 3 filter", "redirector", null, "SKIPPED · redirector phase skipped: " + run.s.redirectProblem()
+                    + " (template: " + template.trim() + "); redirect bypasses were not tested. Fix the template in the "
+                    + TAB + " tab.", ResultsTable.YELLOW, null);
+            redirectNote = " · redirect bypass not tested (invalid redirector template)";
+        } else if (!redirectorSet) {
+            redirectNote = " · redirect bypass not tested (no redirector template set)";
+        }
         for (var group : byAddress.entrySet()) {
             List<Entry> entries = group.getValue();
             Entry first = entries.get(0);
-            long ip = Targets.ipv4(first.parsed().host());
-            List<String[]> variants = new ArrayList<>();
-            for (Targets.Notation n : Targets.notations(ip))
-                if (!n.host().equals(first.parsed().host())) variants.add(new String[]{n.label(), first.parsed().withHost(n.host()), null});
-            String red = Targets.redirect(template, first.url());
-            if (red != null) variants.add(new String[]{"redirect via your redirector", red, first.url()});
+            try {
+                long ip = Targets.ipv4(first.parsed().host());
+                List<String[]> variants = new ArrayList<>();
+                for (Targets.Notation n : Targets.notations(ip))
+                    if (!n.host().equals(first.parsed().host())) variants.add(new String[]{n.label(), first.parsed().withHost(n.host()), null});
+                String red = Targets.redirect(template, first.url());
+                if (red != null) variants.add(new String[]{"redirect via your redirector", red, first.url()});
 
-            String[] passing = null;
-            Entry passed = null;
-            int tried = 0;
-            for (String[] v : variants) {
-                if (!run.budgetLeft()) break;
-                tried++;
-                Probe p = run.probe(v[1], v[2]);
-                Outcome o = oracle.classify(p.sample());
-                if (o.reach() == Reach.REACHABLE || o.reach() == Reach.CLOSED) {
-                    passing = v;
-                    passed = new Entry(v[1], Targets.parse(v[1]), o, p);
-                    break;
+                String[] passing = null;
+                Entry passed = null;
+                int tried = 0;
+                for (String[] v : variants) {
+                    if (!run.budgetLeft()) break;
+                    tried++;
+                    Probe p = run.probe(v[1], v[2]);
+                    Outcome o = oracle.classify(p.sample());
+                    if (o.reach() == Reach.REACHABLE || o.reach() == Reach.CLOSED) {
+                        passing = v;
+                        passed = new Entry(v[1], Targets.parse(v[1]), o, p);
+                        break;
+                    }
                 }
-            }
-            if (passing == null) {
-                String why = tried < variants.size() ? " (budget exhausted after " + tried + ")" : "";
-                run.row("Step 3 filter", group.getKey(), null, "FILTER CONSISTENT · " + tried + " equivalent notation(s) of "
-                        + group.getKey() + " were all refused" + why, ResultsTable.GREEN, null);
-                continue;
-            }
-            bypasses.incrementAndGet();
-            boolean internal = Targets.isInternal(first.parsed().host(), run.s.internalNames());
-            recordBypass(run, oracle, first, passing[0], passed, internal, ok, closedP, invalidP);
-            reportInconsistent(run, group.getKey(), first, passing[0], passed);
+                if (passing == null) {
+                    if (tried < variants.size())
+                        run.row("Step 3 filter", group.getKey(), null, "UNKNOWN · request budget exhausted: only " + tried + " of "
+                                + variants.size() + " equivalent notation(s) of " + group.getKey() + " were tried (all refused)"
+                                + redirectNote, null, null);
+                    else
+                        run.row("Step 3 filter", group.getKey(), null, "FILTER CONSISTENT · " + tried + " equivalent notation(s) of "
+                                + group.getKey() + " were all refused" + redirectNote, ResultsTable.GREEN, null);
+                    continue;
+                }
+                bypasses.incrementAndGet();
+                boolean internal = Targets.isInternal(first.parsed().host(), run.s.internalNames());
+                recordBypass(run, oracle, first, passing[0], passed, internal, ok, closedP, invalidP);
+                reportInconsistent(run, group.getKey(), first, passing[0], passed);
 
-            // Apply the notation that got through to the other refused targets of the same address.
-            for (int i = 1; i < entries.size(); i++) {
-                if (!run.budgetLeft()) break;
-                Entry e = entries.get(i);
+                // Apply the notation that got through to the other refused targets of the same address.
                 boolean viaRedirect = passing[2] != null;
-                String url = viaRedirect ? Targets.redirect(template, e.url()) : e.parsed().withHost(Targets.parse(passing[1]).host());
-                if (url == null) continue;
-                Probe p = run.probe(url, viaRedirect ? e.url() : null);
-                Outcome o = oracle.classify(p.sample());
-                recordBypass(run, oracle, e, passing[0], new Entry(url, Targets.parse(url), o, p), internal, ok, closedP, invalidP);
+                for (int i = 1; i < entries.size(); i++) {
+                    Entry e = entries.get(i);
+                    if (!run.budgetLeft()) {
+                        run.row("Step 3 filter", group.getKey(), null, "UNKNOWN · request budget exhausted: " + (entries.size() - i)
+                                + " other refused target(s) of " + group.getKey() + " were not retried with " + passing[0], null, null);
+                        break;
+                    }
+                    String url = viaRedirect ? Targets.redirect(template, e.url()) : e.parsed().withHost(Targets.parse(passing[1]).host());
+                    if (url == null) {
+                        run.row("Step 3 filter", e.url(), null, "SKIPPED · could not build the " + passing[0] + " URL for this target", null, null);
+                        continue;
+                    }
+                    Probe p = run.probe(url, viaRedirect ? e.url() : null);
+                    Outcome o = oracle.classify(p.sample());
+                    recordBypass(run, oracle, e, passing[0], new Entry(url, Targets.parse(url), o, p), internal, ok, closedP, invalidP);
+                }
+            } catch (RuntimeException ex) {
+                run.failed(group.getKey(), ex);
             }
         }
     }
@@ -421,25 +663,6 @@ public class SsrfPivotExtension implements BurpExtension {
                 : new Outcome(Reach.UNKNOWN, "unstable: REACHABLE, then " + again.reach() + " on a repeat", false);
     }
 
-    private List<String> waitForInteraction(CollaboratorClient c, String oastHost, int seconds) {
-        long deadline = System.currentTimeMillis() + seconds * 1000L;
-        while (true) {
-            try {
-                List<Interaction> l = c.getInteractions(InteractionFilter.interactionPayloadFilter(oastHost));
-                if (!l.isEmpty()) {
-                    Set<String> kinds = new TreeSet<>();
-                    for (Interaction i : l) kinds.add(i.type().name());
-                    return new ArrayList<>(kinds);
-                }
-            } catch (Exception e) {
-                api.logging().logToError(NAME + ": Collaborator poll failed: " + e, e);
-                return List.of();
-            }
-            if (System.currentTimeMillis() >= deadline || Thread.currentThread().isInterrupted()) return List.of();
-            Workers.sleep(500);
-        }
-    }
-
     // ------------------------------------------------------------------ issues
 
     private static final String Q = "\\\\?\"";   // a quote, possibly JSON-escaped when the app wraps the fetched body
@@ -451,6 +674,17 @@ public class SsrfPivotExtension implements BurpExtension {
         if (body == null) return null;
         Matcher m = SIGNATURES.matcher(body);
         return m.find() ? m.group() : null;
+    }
+
+    /** Adds a confirmed finding to the site map; a failure (e.g. Burp Community) is logged and counted. */
+    private void addIssue(Run run, String target, java.util.function.Supplier<AuditIssue> issue) {
+        try {
+            api.siteMap().add(issue.get());
+        } catch (RuntimeException e) {
+            failure("issue insertion", target, run.label() + " of " + run.base.method() + " " + run.base.url(), e,
+                    "could not add the issue to the site map (Burp issues need Burp Suite Professional; the result is "
+                            + "still in the " + TAB + " table)");
+        }
     }
 
     private void reportReachable(Run run, Entry e, Entry refused, Probe ok, Probe closedP) {
@@ -468,22 +702,18 @@ public class SsrfPivotExtension implements BurpExtension {
                 + (refused != null ? "<br><br>The canonical spelling <b>" + Text.html(refused.url()) + "</b> is refused by the "
                 + "application's URL filter; this spelling of the same address is not." : "")
                 + "<br><br>Evidence: the probe, the success baseline and the closed-port baseline.";
-        try {
-            api.siteMap().add(Issues.issue(
-                    meta ? "SSRF reaches the instance-metadata service (SSRF-Pivot)" : "SSRF reaches an internal service (SSRF-Pivot)",
-                    detail,
-                    "Fetch only URLs whose host is on a strict allow-list, resolve the host once and connect to that exact "
-                            + "address, reject private, loopback and link-local addresses after resolution, disable redirects (or "
-                            + "re-validate every hop), and block the instance-metadata address on the network (IMDSv2 / hop limit 1).",
-                    "Server-side request forgery lets an attacker use the server as a proxy into networks it can reach: "
-                            + "internal admin interfaces, databases and caches without authentication, and the cloud metadata service, "
-                            + "which hands out temporary credentials for the instance role.",
-                    e.probe().rr(), AuditIssueSeverity.HIGH, sig != null ? AuditIssueConfidence.CERTAIN : AuditIssueConfidence.FIRM,
-                    e.probe().rr(), ok == null ? null : ok.rr(), closedP == null ? null : closedP.rr(),
-                    refused == null ? null : refused.probe().rr()));
-        } catch (Exception ex) {
-            // Community edition: issues unavailable; the table still shows the result.
-        }
+        addIssue(run, e.url(), () -> Issues.issue(
+                meta ? "SSRF reaches the instance-metadata service (SSRF-Pivot)" : "SSRF reaches an internal service (SSRF-Pivot)",
+                detail,
+                "Fetch only URLs whose host is on a strict allow-list, resolve the host once and connect to that exact "
+                        + "address, reject private, loopback and link-local addresses after resolution, disable redirects (or "
+                        + "re-validate every hop), and block the instance-metadata address on the network (IMDSv2 / hop limit 1).",
+                "Server-side request forgery lets an attacker use the server as a proxy into networks it can reach: "
+                        + "internal admin interfaces, databases and caches without authentication, and the cloud metadata service, "
+                        + "which hands out temporary credentials for the instance role.",
+                e.probe().rr(), AuditIssueSeverity.HIGH, sig != null ? AuditIssueConfidence.CERTAIN : AuditIssueConfidence.FIRM,
+                e.probe().rr(), ok == null ? null : ok.rr(), closedP == null ? null : closedP.rr(),
+                refused == null ? null : refused.probe().rr()));
     }
 
     private void reportInconsistent(Run run, String address, Entry refused, String notation, Entry passed) {
@@ -494,19 +724,15 @@ public class SsrfPivotExtension implements BurpExtension {
                 + "</b>, i.e. the request left the filter and reached the network stack."
                 + "<br><br>The filter compares the URL text instead of the address the fetcher will connect to, so any refused "
                 + "internal address can be reached with an equivalent notation.";
-        try {
-            api.siteMap().add(Issues.issue(
-                    "SSRF URL filter is inconsistent (SSRF-Pivot)",
-                    detail,
-                    "Parse the URL with the same library that performs the fetch, resolve the host, and validate the resulting IP "
-                            + "address (not the host string) against an allow-list; then connect to that validated address.",
-                    "Deny-lists that match URL text are bypassed by alternative IPv4 notations (decimal, hex, octal, short form, "
-                            + "IPv4-mapped IPv6) that URL parsers and resolvers accept as the same address.",
-                    passed.probe().rr(), AuditIssueSeverity.MEDIUM, AuditIssueConfidence.FIRM,
-                    refused.probe().rr(), passed.probe().rr()));
-        } catch (Exception ex) {
-            // Community edition
-        }
+        addIssue(run, passed.url(), () -> Issues.issue(
+                "SSRF URL filter is inconsistent (SSRF-Pivot)",
+                detail,
+                "Parse the URL with the same library that performs the fetch, resolve the host, and validate the resulting IP "
+                        + "address (not the host string) against an allow-list; then connect to that validated address.",
+                "Deny-lists that match URL text are bypassed by alternative IPv4 notations (decimal, hex, octal, short form, "
+                        + "IPv4-mapped IPv6) that URL parsers and resolvers accept as the same address.",
+                passed.probe().rr(), AuditIssueSeverity.MEDIUM, AuditIssueConfidence.FIRM,
+                refused.probe().rr(), passed.probe().rr()));
     }
 
     private void reportMap(Run run, List<Entry> map, Probe ok, Probe closedP, Probe invalidP) {
@@ -518,19 +744,11 @@ public class SsrfPivotExtension implements BurpExtension {
                 + Text.html(run.base.method() + " " + run.base.url()) + "</b>, whose outbound fetch was confirmed with Burp Collaborator. Each target was "
                 + "classified against baselines for a successful fetch, a closed port and an unresolvable host:"
                 + Issues.ul(items) + "See the SSRF-Pivot tab for the request and response of every probe.";
-        try {
-            api.siteMap().add(Issues.issue("SSRF reachability map (SSRF-Pivot)", detail,
-                    "Restrict server-side fetches to an allow-list of hosts and validate the resolved address.",
-                    "This informational issue records what the server can reach through the fetch parameter, for the report.",
-                    ok.rr(), AuditIssueSeverity.INFORMATION, AuditIssueConfidence.FIRM,
-                    ok.rr(), closedP == null ? null : closedP.rr(), invalidP == null ? null : invalidP.rr()));
-        } catch (Exception ex) {
-            // Community edition
-        }
-    }
-
-    private void log(String s) {
-        api.logging().logToOutput(NAME + ": " + s);
+        addIssue(run, "reachability map", () -> Issues.issue("SSRF reachability map (SSRF-Pivot)", detail,
+                "Restrict server-side fetches to an allow-list of hosts and validate the resolved address.",
+                "This informational issue records what the server can reach through the fetch parameter, for the report.",
+                ok.rr(), AuditIssueSeverity.INFORMATION, AuditIssueConfidence.FIRM,
+                ok.rr(), closedP == null ? null : closedP.rr(), invalidP == null ? null : invalidP.rr()));
     }
 
     // ------------------------------------------------------------------ context menu
@@ -594,11 +812,18 @@ public class SsrfPivotExtension implements BurpExtension {
             HttpRequest req = rr.request();
             List<ParsedHttpParameter> params = chosen != null ? List.of(chosen) : candidates(req);
             if (params.isEmpty()) return List.of();
+            boolean ready = client != null && poller != null;
             List<Component> items = new ArrayList<>();
             for (ParsedHttpParameter p : params) {
                 JMenuItem item = new JMenuItem(MENU + " (" + paramLabel(p) + ")");
-                item.setToolTipText("Resends this " + req.method() + " request once per probe with only this value replaced.");
+                item.setEnabled(ready);
+                item.setToolTipText(ready ? "Resends this " + req.method() + " request once per probe with only this value replaced."
+                        : "Disabled: Burp Collaborator is unavailable (" + collabError + "). " + COLLAB_HELP);
                 item.addActionListener(e -> {
+                    if (client == null || poller == null) {
+                        showCollaboratorState();
+                        return;
+                    }
                     Settings s = snapshot();
                     saveSettings();
                     Workers.run(api, pool, () -> assess(req, p, s));

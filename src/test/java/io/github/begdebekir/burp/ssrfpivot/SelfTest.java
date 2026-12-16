@@ -7,6 +7,9 @@ import io.github.begdebekir.burp.test.T;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Offline unit tests of the pure logic: URL parsing, IPv4 notations, internal-address test, target lists, the
  *  response oracle and service signatures. Request-level behaviour is covered by the end-to-end test. */
@@ -189,6 +192,102 @@ public final class SelfTest {
         T.check("metadata listing signature", SsrfPivotExtension.signature("ami-id\ninstance-id\n") != null);
         T.check("no signature in a normal page", SsrfPivotExtension.signature("<html>hello</html>") == null);
 
+
+        // ---- settings validation (inline error labels and skipped-phase rows)
+        T.check("blank redirector is no problem (phase off)", Targets.redirectProblem("") == null && Targets.redirectProblem(null) == null);
+        T.check("valid redirector has no problem", Targets.redirectProblem("https://r.example/?to={target}") == null);
+        T.check("missing placeholder reported", String.valueOf(Targets.redirectProblem("https://r.example/?to=")).contains("{target}"));
+        T.check("relative template reported", String.valueOf(Targets.redirectProblem("/go?to={target}")).contains("absolute"));
+        T.check("gopher template reported", Targets.redirectProblem("gopher://r.example/{target}") != null);
+        T.check("template with a space reported", Targets.redirectProblem("https://r.example/?to={target} x") != null);
+        T.check("relative template unused by redirect()", Targets.redirect("/go?to={target}", "http://x/") == null);
+        T.check("null template unused by redirect()", Targets.redirect(null, "http://x/") == null);
+        T.eq("invalid target lines listed", List.of("127.0.0.1:8080", "gopher://127.0.0.1/"),
+                Targets.invalidTargets("# comment\nhttp://127.0.0.1/\n127.0.0.1:8080\ngopher://127.0.0.1/\n\n"));
+        T.check("default targets are all valid", Targets.invalidTargets(Targets.DEFAULT_TARGETS).isEmpty());
+        T.eq("invalid host names listed", List.of("bad host"), Targets.invalidHostnames("# c\njenkins.corp.local\nbad host\nhttp://x.internal:8080/"));
+        T.eq("short list caps at five", "a, b, c, d, e (+2 more)", SsrfPivotExtension.shortList(List.of("a", "b", "c", "d", "e", "f", "g")));
+
+        // ---- descriptive name
+        T.eq("extension name", "SSRF-Pivot \u2013 SSRF Reachability Mapper", SsrfPivotExtension.NAME);
+        T.eq("tab name", "SSRF-Pivot", SsrfPivotExtension.TAB);
+        T.check("poll interval at least 2 s", SsrfPivotExtension.POLL_MS >= 2000);
+
+        collabPoller();
+
         T.done();
+    }
+
+    /** The shared Collaborator poller: one poll per interval for all waiters, bounded waits, failures, unload. */
+    static void collabPoller() {
+        try {
+            // An interaction for a registered payload is found (the first poll runs as soon as a probe was sent).
+            List<String> log = new CopyOnWriteArrayList<>();
+            CollabPoller p = new CollabPoller(() -> List.of(new CollabPoller.Hit("abc", "DNS"), new CollabPoller.Hit("abc", "HTTP")),
+                    300, e -> log.add(e.toString()));
+            CollabPoller.Waiter w = p.register("abc", "abc.oast.test");
+            long t0 = System.currentTimeMillis();
+            CollabPoller.Result r = p.await(w, 5);
+            T.check("poller: interaction found", r.found() && r.error() == null);
+            T.eq("poller: kinds sorted and merged", List.of("DNS", "HTTP"), r.kinds());
+            T.check("poller: found without waiting for the deadline", System.currentTimeMillis() - t0 < 2000);
+            T.eq("poller: waiter removed after the wait", 0, p.waiting());
+            // Matching by the payload host when the interaction id is the host's first label.
+            CollabPoller.Waiter byHost = p.register("other-id", "abc.oast.test");
+            T.check("poller: matched by payload host", p.await(byHost, 2).found());
+            p.stop();
+
+            // Two concurrent waiters share one poll per interval; a 0 s wait still gets one look after the probe.
+            AtomicInteger calls = new AtomicInteger();
+            CollabPoller shared = new CollabPoller(() -> { calls.incrementAndGet(); return List.of(); }, 400, e -> log.add(e.toString()));
+            T.check("poller: 0 s wait still polls once", !shared.await(shared.register("zero", "zero.oast.test"), 0).found()
+                    && shared.polls() >= 1);
+            int before = shared.polls();
+            CollabPoller.Waiter a = shared.register("a", "a.oast.test"), b = shared.register("b", "b.oast.test");
+            List<CollabPoller.Result> results = new CopyOnWriteArrayList<>();
+            Thread ta = new Thread(() -> results.add(shared.await(a, 2))), tb = new Thread(() -> results.add(shared.await(b, 2)));
+            long s0 = System.currentTimeMillis();
+            ta.start(); tb.start(); ta.join(10_000); tb.join(10_000);
+            long elapsed = System.currentTimeMillis() - s0;
+            int made = shared.polls() - before;
+            T.check("poller: both waits ended, nothing found", results.size() == 2 && results.stream().noneMatch(CollabPoller.Result::found));
+            T.check("poller: waits bounded (" + elapsed + " ms)", elapsed >= 1900 && elapsed < 2000 + 2 * 400 + 1000);
+            T.check("poller: one shared poll per interval (" + made + " polls in " + elapsed + " ms)", made <= elapsed / 400 + 1);
+            T.eq("poller: source called once per poll", shared.polls(), calls.get());
+            shared.stop();
+
+            // A failing poll ends the wait with the error and is reported to the error sink.
+            List<String> errors = new CopyOnWriteArrayList<>();
+            CollabPoller failing = new CollabPoller(() -> { throw new IllegalStateException("collaborator down"); }, 300, e -> errors.add(e.getMessage()));
+            CollabPoller.Result fr = failing.await(failing.register("f", "f.oast.test"), 10);
+            T.check("poller: poll failure ends the wait", !fr.found() && fr.error() != null && fr.error().contains("collaborator down"));
+            T.check("poller: poll failure reported", errors.contains("collaborator down"));
+            failing.stop();
+
+            // stop() (extension unload) releases a long wait at once.
+            CollabPoller slow = new CollabPoller(List::of, 300, e -> log.add(e.toString()));
+            CollabPoller.Waiter sw = slow.register("s", "s.oast.test");
+            List<CollabPoller.Result> sr = new CopyOnWriteArrayList<>();
+            Thread st = new Thread(() -> sr.add(slow.await(sw, 60)));
+            st.start();
+            Thread.sleep(500);
+            long u0 = System.currentTimeMillis();
+            slow.stop();
+            st.join(5000);
+            T.check("poller: unload releases the waiter", sr.size() == 1 && !sr.get(0).found()
+                    && String.valueOf(sr.get(0).error()).contains("unloading") && System.currentTimeMillis() - u0 < 1500);
+
+            // A poll that never returns cannot hold a wait past the hard bound.
+            CountDownLatch never = new CountDownLatch(1);
+            CollabPoller stuck = new CollabPoller(() -> { never.await(); return List.of(); }, 100, e -> log.add(e.toString()));
+            long h0 = System.currentTimeMillis();
+            CollabPoller.Result hr = stuck.await(stuck.register("h", "h.oast.test"), 0);
+            long held = System.currentTimeMillis() - h0;
+            T.check("poller: hung poll bounded (" + held + " ms)", !hr.found() && held < 2 * 100 + CollabPoller.HARD_SLACK_MS + 1000);
+            stuck.stop();
+            T.check("poller: no unexpected errors", log.isEmpty());
+        } catch (InterruptedException e) {
+            T.check("poller tests interrupted", false);
+        }
     }
 }
